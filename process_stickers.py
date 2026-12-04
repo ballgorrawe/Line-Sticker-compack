@@ -47,6 +47,7 @@ GRID_ROWS = 4
 
 # Flood-fill background removal settings
 BG_TOLERANCE = 38          # Distance from pure white (255, 255, 255) for flood-fill
+BG_SATURATION_MAX = 14     # Max RGB channel spread for background (protects pale cream/pastel fills)
 FEATHER_TOLERANCE = 72     # Soft edge cleanup for JPEG anti-aliasing right on border
 
 # White stroke settings (in pixels at target output size)
@@ -69,16 +70,44 @@ MAX_ZIP_SIZE_MB = 60
 MAX_ZIP_SIZE_BYTES = MAX_ZIP_SIZE_MB * 1024 * 1024
 
 
-def find_grid_splits(img_rgb: np.ndarray, cols: int, rows: int) -> tuple[list[int], list[int]]:
+def _best_valley_midpoint(counts: np.ndarray, lo: int, hi: int, expected: int) -> int:
     """
-    Find optimal vertical and horizontal split coordinates by locating the center
-    of the cleanest white valley near each expected 1/cols and 1/rows boundary.
+    Find all contiguous runs of minimum-count pixels in counts[lo:hi],
+    pick the widest contiguous run (ties broken by proximity to `expected`),
+    and return its midpoint. Prevents averaging across disconnected gaps
+    (such as gaps between letters or between a caption and a character).
+    """
+    window = counts[lo:hi]
+    min_val = window.min()
+    indices = np.where(window == min_val)[0] + lo
+
+    runs: list[tuple[int, int]] = []
+    start = prev = int(indices[0])
+    for v in indices[1:]:
+        iv = int(v)
+        if iv == prev + 1:
+            prev = iv
+        else:
+            runs.append((start, prev))
+            start = prev = iv
+    runs.append((start, prev))
+
+    best_start, best_end = max(
+        runs,
+        key=lambda r: (r[1] - r[0] + 1, -abs(((r[0] + r[1]) // 2) - expected)),
+    )
+    return (best_start + best_end) // 2
+
+
+def find_grid_splits(img_rgb: np.ndarray, cols: int, rows: int) -> tuple[list[int], list[list[int]]]:
+    """
+    Find optimal vertical and per-column horizontal split coordinates by locating
+    the widest clean white valley near each expected 1/cols and 1/rows boundary.
     """
     h, w, _ = img_rgb.shape
     nonwhite = (img_rgb < 235).any(axis=2)
 
     col_counts = nonwhite.sum(axis=0)
-    row_counts = nonwhite.sum(axis=1)
 
     search_x = max(10, int(w / cols * 0.25))
     search_y = max(10, int(h / rows * 0.25))
@@ -88,33 +117,31 @@ def find_grid_splits(img_rgb: np.ndarray, cols: int, rows: int) -> tuple[list[in
         exp = int(round(w * i / cols))
         lo = max(1, exp - search_x)
         hi = min(w - 1, exp + search_x + 1)
-        window = col_counts[lo:hi]
-        min_val = window.min()
-        candidates = np.where(window == min_val)[0] + lo
-        mid = int((candidates[0] + candidates[-1]) // 2)
-        x_splits.append(mid)
+        x_splits.append(_best_valley_midpoint(col_counts, lo, hi, exp))
     x_splits.append(w)
 
-    y_splits = [0]
-    for i in range(1, rows):
-        exp = int(round(h * i / rows))
-        lo = max(1, exp - search_y)
-        hi = min(h - 1, exp + search_y + 1)
-        window = row_counts[lo:hi]
-        min_val = window.min()
-        candidates = np.where(window == min_val)[0] + lo
-        mid = int((candidates[0] + candidates[-1]) // 2)
-        y_splits.append(mid)
-    y_splits.append(h)
+    y_splits_per_col: list[list[int]] = []
+    for c in range(cols):
+        sub_nonwhite = nonwhite[:, x_splits[c] : x_splits[c + 1]]
+        sub_row_counts = sub_nonwhite.sum(axis=1)
+        col_y = [0]
+        for i in range(1, rows):
+            exp = int(round(h * i / rows))
+            lo = max(1, exp - search_y)
+            hi = min(h - 1, exp + search_y + 1)
+            col_y.append(_best_valley_midpoint(sub_row_counts, lo, hi, exp))
+        col_y.append(h)
+        y_splits_per_col.append(col_y)
 
-    return x_splits, y_splits
+    return x_splits, y_splits_per_col
 
 
 def flood_fill_remove_white(cell_img: Image.Image, tolerance: int = BG_TOLERANCE) -> Image.Image:
     """
     Remove solid white background using 4-connected Flood-fill starting from a 2px
     synthetic white border around the cell so it reaches all outer background areas
-    while preserving enclosed white regions (eyes, pillows, Thai letter loops, etc.).
+    while preserving enclosed white regions (eyes, pillows, Thai letter loops, etc.)
+    and pale tinted fills (cream skin, pastel shading) via saturation checking.
     """
     rgb = np.array(cell_img.convert("RGB"), dtype=np.int16)
     h, w, _ = rgb.shape
@@ -126,7 +153,8 @@ def flood_fill_remove_white(cell_img: Image.Image, tolerance: int = BG_TOLERANCE
 
     diff = 255 - padded
     max_diff = diff.max(axis=2)
-    is_near_white = max_diff <= tolerance
+    sat = padded.max(axis=2) - padded.min(axis=2)
+    is_near_white = (max_diff <= tolerance) & (sat <= BG_SATURATION_MAX)
 
     bg_mask = np.zeros((ph, pw), dtype=bool)
     queue: deque[tuple[int, int]] = deque()
@@ -295,13 +323,13 @@ def process_sheet(sheet_path: Path, out_dir: Path, cols: int = GRID_COLS, rows: 
 
     sheet_img = Image.open(sheet_path).convert("RGB")
     sheet_arr = np.array(sheet_img)
-    x_splits, y_splits = find_grid_splits(sheet_arr, cols, rows)
+    x_splits, y_splits_per_col = find_grid_splits(sheet_arr, cols, rows)
     total = cols * rows
 
     print(f"Input sheet : {sheet_path} ({sheet_img.width} x {sheet_img.height} px)")
     print(f"Output dir  : {out_dir}")
     print(f"Col splits  : {x_splits}")
-    print(f"Row splits  : {y_splits}")
+    print(f"Row splits  : {y_splits_per_col}")
     print("-" * 60)
 
     first_fg: Image.Image | None = None
@@ -310,7 +338,7 @@ def process_sheet(sheet_path: Path, out_dir: Path, cols: int = GRID_COLS, rows: 
     for r in range(rows):
         for c in range(cols):
             x0, x1 = x_splits[c], x_splits[c + 1]
-            y0, y1 = y_splits[r], y_splits[r + 1]
+            y0, y1 = y_splits_per_col[c][r], y_splits_per_col[c][r + 1]
             cell = sheet_img.crop((x0, y0, x1, y1))
 
             fg = flood_fill_remove_white(cell, tolerance=BG_TOLERANCE)
