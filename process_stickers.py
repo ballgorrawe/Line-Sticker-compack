@@ -1,5 +1,5 @@
 """
-LINE Sticker Sheet Processor (Multi-Set, 6x4 Grid -> 24 Stickers + main.png + tab.png)
+LINE Sticker Sheet Processor (Multi-Set, 6x4 Grid -> 24 Stickers + main.png + tab.png + ZIP)
 
 Folder layout:
   sheets/<set_name>.(jpg|png)       -> Input sticker sheets
@@ -7,15 +7,20 @@ Folder layout:
     - 01.png .. 24.png : 370 x 320 px (10 px padding)
     - main.png         : 240 x 240 px (10 px padding, from sticker 01)
     - tab.png          :  96 x  74 px ( 4 px padding, from sticker 01)
+  output_zip/<set_name>_upload.zip  -> Upload-ready ZIPs (26 flat PNGs inside, <= 60 MB)
 
 Usage:
-  # Process all NEW sheets inside sheets/ (skips already-generated sets)
+  # Process all NEW sheets inside sheets/ and create missing ZIPs
   python process_stickers.py
 
-  # Re-process all sheets inside sheets/ (overwrite existing sets)
+  # Re-process all sheets inside sheets/ (overwrite existing sets & ZIPs)
   python process_stickers.py --force
 
-  # Process a single specific sheet into its own folder
+  # Only create/refresh ZIP files from existing output_line/ folders
+  python process_stickers.py --zip-only
+  python process_stickers.py --zip-only --name set01_chubby_puppy
+
+  # Process a single specific sheet into its own folder + ZIP
   python process_stickers.py sheets\\set02_alien_bunny.jpg
   python process_stickers.py path\\to\\my_sheet.png --name my_custom_set
 """
@@ -25,6 +30,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from pathlib import Path
+import zipfile
 import numpy as np
 from PIL import Image
 
@@ -32,6 +38,7 @@ from PIL import Image
 BASE_DIR = Path(__file__).resolve().parent
 SHEETS_DIR = BASE_DIR / "sheets"
 OUTPUT_ROOT = BASE_DIR / "output_line"
+ZIP_OUTPUT_DIR = BASE_DIR / "output_zip"
 
 SUPPORTED_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 
@@ -56,6 +63,10 @@ MAIN_PADDING = 10
 
 TAB_SIZE = (96, 74)
 TAB_PADDING = 4
+
+# LINE Creators Market ZIP upload limit
+MAX_ZIP_SIZE_MB = 60
+MAX_ZIP_SIZE_BYTES = MAX_ZIP_SIZE_MB * 1024 * 1024
 
 
 def find_grid_splits(img_rgb: np.ndarray, cols: int, rows: int) -> tuple[list[int], list[int]]:
@@ -346,9 +357,64 @@ def process_sheet(sheet_path: Path, out_dir: Path, cols: int = GRID_COLS, rows: 
     print(f"Done! Created {total + 2} LINE-ready PNG files in: {out_dir}\n")
 
 
+def create_sticker_zip(
+    source_dir: Path,
+    zip_path: Path,
+    total_stickers: int = GRID_COLS * GRID_ROWS,
+) -> Path:
+    """
+    Compress LINE-ready PNG files (01.png..NN.png, main.png, tab.png) from `source_dir`
+    directly into the root of `zip_path` (no nested directories) and validate that the
+    resulting ZIP does not exceed LINE's 60 MB size limit.
+    """
+    if not source_dir.exists():
+        raise FileNotFoundError(f"ไม่พบโฟลเดอร์ต้นทางสำหรับบีบอัด: {source_dir}")
+
+    expected_names = [f"{i:02d}.png" for i in range(1, total_stickers + 1)] + [
+        "main.png",
+        "tab.png",
+    ]
+    missing = [name for name in expected_names if not (source_dir / name).is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"ไม่พบไฟล์ PNG ครบตามกำหนดใน {source_dir} "
+            f"(ขาด {len(missing)} ไฟล์: {', '.join(missing)})"
+        )
+
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(
+        zip_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+    ) as zf:
+        for name in expected_names:
+            file_path = source_dir / name
+            # Store each PNG directly at the root of the ZIP archive (no nested folder)
+            zf.write(file_path, arcname=name)
+
+    zip_size_bytes = zip_path.stat().st_size
+    zip_size_kb = zip_size_bytes / 1024
+    zip_size_mb = zip_size_bytes / (1024 * 1024)
+
+    if zip_size_bytes > MAX_ZIP_SIZE_BYTES:
+        raise ValueError(
+            f"ไฟล์ ZIP เกินขนาดสูงสุดตามเกณฑ์ของ LINE ({MAX_ZIP_SIZE_MB} MB): "
+            f"{zip_path.name} มีขนาด {zip_size_mb:.2f} MB ({zip_size_bytes:,} bytes)"
+        )
+
+    print(
+        f"[ZIP  ] สร้างไฟล์สำเร็จ: {zip_path.name} "
+        f"({len(expected_names)} ไฟล์ PNG โดยตรง ไม่มีโฟลเดอร์ซ้อน)"
+    )
+    print(f"        ตำแหน่งไฟล์ : {zip_path}")
+    print(
+        f"        ขนาดไฟล์ ZIP: {zip_size_mb:.2f} MB ({zip_size_kb:,.1f} KB) "
+        f"[ผ่านเกณฑ์ไม่เกิน {MAX_ZIP_SIZE_MB} MB ของ LINE]\n"
+    )
+    return zip_path
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Split 6x4 LINE sticker sheets into separate per-set folders."
+        description="Split 6x4 LINE sticker sheets into per-set folders and LINE-ready ZIP files."
     )
     parser.add_argument(
         "sheet",
@@ -360,12 +426,17 @@ def parse_args() -> argparse.Namespace:
         "--name",
         type=str,
         default=None,
-        help="Custom output subfolder name inside output_line/ (only used with a single sheet).",
+        help="Custom set name inside output_line/ (used with a single sheet or --zip-only).",
     )
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Overwrite existing output subfolders when running in batch mode.",
+        help="Overwrite existing output subfolders and ZIP files when running in batch mode.",
+    )
+    parser.add_argument(
+        "--zip-only",
+        action="store_true",
+        help="Skip image processing and only create ZIP files from existing folders in output_line/.",
     )
     parser.add_argument("--cols", type=int, default=GRID_COLS, help="Grid columns (default: 6)")
     parser.add_argument("--rows", type=int, default=GRID_ROWS, help="Grid rows (default: 4)")
@@ -374,6 +445,32 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    total_stickers = args.cols * args.rows
+
+    if args.zip_only:
+        if args.name:
+            out_dir = OUTPUT_ROOT / args.name
+            zip_path = ZIP_OUTPUT_DIR / f"{args.name}_upload.zip"
+            create_sticker_zip(out_dir, zip_path, total_stickers=total_stickers)
+            return
+
+        if not OUTPUT_ROOT.exists():
+            print(f"ไม่พบโฟลเดอร์ผลลัพธ์: {OUTPUT_ROOT}")
+            return
+
+        set_dirs = sorted(p for p in OUTPUT_ROOT.iterdir() if p.is_dir())
+        if set_dirs:
+            for out_dir in set_dirs:
+                zip_path = ZIP_OUTPUT_DIR / f"{out_dir.name}_upload.zip"
+                create_sticker_zip(out_dir, zip_path, total_stickers=total_stickers)
+            print(f"Summary: created {len(set_dirs)} ZIP file(s).")
+        elif any(OUTPUT_ROOT.glob("*.png")):
+            zip_path = ZIP_OUTPUT_DIR / "stickers_upload.zip"
+            create_sticker_zip(OUTPUT_ROOT, zip_path, total_stickers=total_stickers)
+            print("Summary: created 1 ZIP file.")
+        else:
+            print(f"ไม่พบไฟล์สติ๊กเกอร์สำหรับบีบอัดใน {OUTPUT_ROOT}")
+        return
 
     if args.sheet is not None:
         sheet_path = args.sheet.resolve()
@@ -382,6 +479,8 @@ def main() -> None:
         set_name = args.name or sheet_path.stem
         out_dir = OUTPUT_ROOT / set_name
         process_sheet(sheet_path, out_dir, cols=args.cols, rows=args.rows)
+        zip_path = ZIP_OUTPUT_DIR / f"{set_name}_upload.zip"
+        create_sticker_zip(out_dir, zip_path, total_stickers=total_stickers)
         return
 
     SHEETS_DIR.mkdir(parents=True, exist_ok=True)
@@ -395,19 +494,30 @@ def main() -> None:
 
     processed = 0
     skipped = 0
+    zipped = 0
 
     for sheet_path in sheet_files:
-        out_dir = OUTPUT_ROOT / sheet_path.stem
+        set_name = sheet_path.stem
+        out_dir = OUTPUT_ROOT / set_name
+        zip_path = ZIP_OUTPUT_DIR / f"{set_name}_upload.zip"
         already_exists = out_dir.exists() and any(out_dir.glob("*.png"))
         if already_exists and not args.force:
-            print(f"[SKIP] {sheet_path.stem} -> {out_dir} (มีไฟล์อยู่แล้ว ใช้ --force หากต้องการสร้างทับ)")
+            print(f"[SKIP] {set_name} -> {out_dir} (มีไฟล์อยู่แล้ว ใช้ --force หากต้องการสร้างทับ)")
             skipped += 1
+            if not zip_path.exists():
+                create_sticker_zip(out_dir, zip_path, total_stickers=total_stickers)
+                zipped += 1
             continue
 
         process_sheet(sheet_path, out_dir, cols=args.cols, rows=args.rows)
+        create_sticker_zip(out_dir, zip_path, total_stickers=total_stickers)
         processed += 1
+        zipped += 1
 
-    print(f"Summary: processed {processed} set(s), skipped {skipped} existing set(s).")
+    print(
+        f"Summary: processed {processed} set(s), skipped {skipped} existing set(s), "
+        f"created {zipped} ZIP file(s)."
+    )
 
 
 if __name__ == "__main__":

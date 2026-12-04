@@ -9,7 +9,8 @@
   - `01.png` – `24.png` ขนาด `370 x 320 px` (เว้นขอบ 10 px)
   - `main.png` ขนาด `240 x 240 px` (เว้นขอบ 10 px, สร้างจากรูป `01`)
   - `tab.png` ขนาด `96 x 74 px` (เว้นขอบ 4 px, สร้างจากรูป `01`)
-- `process_stickers.py` — สคริปต์ตัดแบ่ง ลบพื้นหลัง ใส่ขอบขาว และจัดขนาด
+- `output_zip/<ชื่อชุด>_upload.zip` — โฟลเดอร์รวมไฟล์ ZIP พร้อมอัปโหลดขึ้น LINE Creators Market (เก็บไฟล์ PNG ทั้ง 26 ไฟล์โดยตรง ไม่มีโฟลเดอร์ซ้อน และตรวจสอบขนาดไม่เกิน 60 MB)
+- `process_stickers.py` — สคริปต์ตัดแบ่ง ลบพื้นหลัง ใส่ขอบขาว จัดขนาด และสร้างไฟล์ ZIP
 - `requirements.txt` — ไลบรารีที่ใช้งาน (`pillow`, `numpy`)
 
 ## วิธีใช้งานบน Windows (PowerShell)
@@ -30,10 +31,17 @@
 .\.venv\Scripts\python.exe process_stickers.py path\to\image.png --name my_new_set
 ```
 
-### 3. สั่งประมวลผลใหม่ทั้งหมด (เขียนทับชุดเดิม)
+### 3. สั่งประมวลผลใหม่ทั้งหมด (เขียนทับชุดเดิมและ ZIP เดิม)
 
 ```powershell
 .\.venv\Scripts\python.exe process_stickers.py --force
+```
+
+### 4. สร้างเฉพาะไฟล์ ZIP จากโฟลเดอร์ใน `output_line/` ที่มีอยู่แล้ว
+
+```powershell
+.\.venv\Scripts\python.exe process_stickers.py --zip-only
+.\.venv\Scripts\python.exe process_stickers.py --zip-only --name set01_chubby_puppy
 ```
 
 ## การปรับแต่งค่า (ใน `process_stickers.py`)
